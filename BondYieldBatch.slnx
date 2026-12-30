@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/BondYieldBatch/BondYieldBatch.csproj" />
+  <Project Path="tests/BondYieldBatch.Tests/BondYieldBatch.Tests.csproj" />
+</Solution>
