@@ -1,0 +1,21 @@
+# Optional local-only OpenTelemetry viewer. The default Compose path is unchanged.
+services:
+  dashboard:
+    image: mcr.microsoft.com/aspire/dashboard:17.0.1
+    environment:
+      # Anonymous access is acceptable only for this local learning setup because
+      # both the UI and telemetry ingestion are confined to the host loopback.
+      ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+    ports:
+      - "127.0.0.1:18888:18888"
+    expose:
+      - "18889"
+
+  batch:
+    environment:
+      OTEL_SERVICE_NAME: bond-yield-batch
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://dashboard:18889
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+    depends_on:
+      dashboard:
+        condition: service_started

@@ -1,3 +1,4 @@
+using BondYieldBatch.Diagnostics;
 using BondYieldBatch.Domain;
 using Npgsql;
 
@@ -54,9 +55,10 @@ public sealed class PostgresYieldRepository(NpgsqlDataSource dataSource)
         string dayCountConvention;
         DateOnly previousCouponDate;
 
-        await using (var connection = await dataSource.OpenConnectionAsync(cancellationToken))
-        await using (var command = new NpgsqlCommand(termsSql, connection))
+        using (BatchTelemetry.Measure("db.load_bond_terms"))
         {
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var command = new NpgsqlCommand(termsSql, connection);
             command.Parameters.AddWithValue("bond_id", request.BondId);
             command.Parameters.AddWithValue("settlement_date", request.SettlementDate);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -80,9 +82,10 @@ public sealed class PostgresYieldRepository(NpgsqlDataSource dataSource)
             """;
 
         var futureCashflows = new List<decimal>();
-        await using (var connection = await dataSource.OpenConnectionAsync(cancellationToken))
-        await using (var command = new NpgsqlCommand(cashflowsSql, connection))
+        using (BatchTelemetry.Measure("db.load_future_cashflows"))
         {
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var command = new NpgsqlCommand(cashflowsSql, connection);
             command.Parameters.AddWithValue("bond_id", request.BondId);
             command.Parameters.AddWithValue("settlement_date", request.SettlementDate);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);

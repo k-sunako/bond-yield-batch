@@ -1,0 +1,17 @@
+# Optional overlay for controlled PostgreSQL network-latency experiments.
+# Use together with docker-compose.yml; the default Compose path remains direct.
+services:
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    ports:
+      - "127.0.0.1:8474:8474"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  batch:
+    environment:
+      ConnectionStrings__Postgres: "Host=toxiproxy;Port=8666;Database=${POSTGRES_DB:-bond_yield};Username=${POSTGRES_USER:-bond_app};Password=${POSTGRES_PASSWORD:-local_dev_only_change_me}"
+    depends_on:
+      toxiproxy:
+        condition: service_started

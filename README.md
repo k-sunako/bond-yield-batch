@@ -139,6 +139,33 @@ docker compose exec -T db psql -U bond_app -d bond_yield \
 
 初回seedの書籍サンプルrequestはこのスクリプトでは更新・削除しません。DB volumeを作り直す操作は不要です。
 
+## OpenTelemetryによる処理時間・SQLの見える化
+
+バッチは常に処理段階ごとの所要時間を標準出力に要約します。OTel出力は既定では無効で、任意のComposeオーバーレイを使うと、アプリ独自の処理スパンとNpgsqlのDBコマンドスパン／メトリクスをローカルのAspire Dashboardへ送ります。
+
+ローカルDashboardを起動します。UIは `127.0.0.1:18888` のみに公開し、学習用の匿名アクセスを有効にしています。これはローカル開発専用です。共有ネットワークや本番環境ではこの設定を使わないでください。
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d db dashboard
+until curl --fail --silent --output /dev/null http://127.0.0.1:18888/; do sleep 1; done
+```
+
+必要な合成データが `pending` であることを確認してから、計測オーバーレイ付きでバッチを実行します。全件処理済みなら新しい小さなrunを生成するか、対象runを意図して再度pendingにしてください。requestがない場合もバッチ全体とpending一覧取得のスパン・時間は記録されます。
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.observability.yml run --rm batch
+```
+
+ブラウザーで [http://127.0.0.1:18888](http://127.0.0.1:18888) を開くと、`bond-yield-batch` のトレースとメトリクスを確認できます。主なトレースは `batch.run` → `batch.list_pending` と、各 `batch.request` → 入力読込／計算／保存です。入力読込は債券条件と将来キャッシュフローに分かれ、Npgsqlが各DBコマンドのスパンを追加します。独自メトリクスは `bond_yield.batch.stage.duration` と `bond_yield.batch.requests`、Npgsqlの接続プール・コマンド関連メトリクスも送信します。
+
+標準出力の `Timing summary` には各stageの件数、合計、p50、p95、最大時間を表示します。各stageは入れ子なので、親と子の時間を足し合わせないでください。OTelを有効にしたトレース取得自体にも小さな計測コストがあるため、診断用の実行と、計測を無効にした生の性能比較は分けます。Aspire Dashboardは開発時の短期確認用で、終了するとテレメトリは保持されません。
+
+Dashboardだけを止める場合（PostgreSQLとそのデータは止めません）:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.observability.yml stop dashboard
+```
+
 ## ToxiproxyでDB通信に遅延を加える
 
 通常のCompose設定では、バッチはPostgreSQLへ直接接続します。遅延試験では追加の `docker-compose.toxiproxy.yml` を重ね、バッチとDBの間にToxiproxyを挟みます。通常設定は変更されないため、試験後は通常どおり `docker compose run --rm batch` を使えます。
