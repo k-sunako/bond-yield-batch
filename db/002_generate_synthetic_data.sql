@@ -161,6 +161,18 @@ SELECT
     bond_id, annual_coupon_rate, payment_frequency, day_count_convention, 'JPY'
 FROM _synthetic_bonds;
 
+-- Keep the last coupon as historical schedule data. The batch infers the
+-- previous coupon date from cashflows on or before the settlement date.
+INSERT INTO bond_cashflows (
+    bond_id, payment_date, coupon_amount_per_100, principal_amount_per_100
+)
+SELECT
+    bond.bond_id,
+    bond.previous_coupon_date,
+    (100.0 * bond.annual_coupon_rate / bond.payment_frequency)::numeric(18, 10),
+    0::numeric(18, 10)
+FROM _synthetic_bonds AS bond;
+
 INSERT INTO bond_cashflows (
     bond_id, payment_date, coupon_amount_per_100, principal_amount_per_100
 )
