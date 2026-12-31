@@ -72,7 +72,7 @@ Docker イメージは .NET 10 SDK/runtime を使ってビルドします。
 
 現在の計算器で失敗しないよう、決済日は2026-08-20、利払日は毎月15日、30/360の端点に2月・31日を使わない規則的スケジュールです。実市場データではなく、性能確認・学習用の合成値です。PostgreSQLの同じバージョンとseedであれば値を再現できますが、生成ごとに別のrun IDで追加されます。
 
-```sh
+```bash
 # DBだけを起動（初回は先に docker compose up --build を実行してもよい）
 docker compose up -d db
 
@@ -85,22 +85,22 @@ docker compose exec -T db psql -U bond_app -d bond_yield \
 docker compose exec db psql -U bond_app -d bond_yield -c \
   "SELECT status, count(*) FROM yield_requests WHERE bond_id LIKE 'SYNTH-12345-%' GROUP BY status;"
 
-# バッチ全体の経過時間を測定
-/usr/bin/time -f 'elapsed=%e sec' docker compose run --rm batch
+# Bash / Zsh の time でバッチ全体の経過時間を測定
+time docker compose run --rm batch
 
 # 処理件数と、既知YTMに対する最大誤差を確認
 docker compose exec db psql -U bond_app -d bond_yield -c \
   "SELECT t.run_id, count(*) AS generated, count(x.request_id) AS calculated, max(abs(x.yield_rate - t.expected_yield)) AS max_abs_yield_error FROM synthetic_yield_targets t LEFT JOIN yield_results x USING (request_id) WHERE t.run_id = '12345' GROUP BY t.run_id;"
 ```
 
-`/usr/bin/time` の値にはバッチコンテナの起動・DB接続も含まれ、純粋な計算時間ではありません。100件・1,000件・10,000件を別々に生成・処理して比べるのが簡単です。生成SQL自体にも `psql` の `\timing` を有効にしてあります。現在のバッチはrequestを順番に処理し、requestごとに債券条件・キャッシュフローの取得と結果保存を行うため、これはDBアクセスを含む全体の小規模な比較です。Auroraや本番負荷の性能を示すものではありません。
+`time` は Bash / Zsh のシェル組み込み機能を使うため、GNU `/usr/bin/time` を別途インストールする必要はありません。表示形式はシェルによって異なります。計測値にはバッチコンテナの起動・DB接続も含まれ、純粋な計算時間ではありません。100件・1,000件・10,000件を別々に生成・処理して比べるのが簡単です。生成SQL自体にも `psql` の `\timing` を有効にしてあります。現在のバッチはrequestを順番に処理し、requestごとに債券条件・キャッシュフローの取得と結果保存を行うため、これはDBアクセスを含む全体の小規模な比較です。Auroraや本番負荷の性能を示すものではありません。
 
 同じrunを再計測するには、`12345` をrun IDに置き換えてrequestをpendingに戻し、再実行します（既存結果はバッチのUPSERTで更新されます）:
 
-```sh
+```bash
 docker compose exec db psql -U bond_app -d bond_yield -c \
   "UPDATE yield_requests SET status = 'pending', error_message = NULL, processed_at = NULL WHERE bond_id LIKE 'SYNTH-12345-%';"
-/usr/bin/time -f 'elapsed=%e sec' docker compose run --rm batch
+time docker compose run --rm batch
 ```
 
 生成データの削除（run ID単位）:
