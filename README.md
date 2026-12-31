@@ -12,6 +12,67 @@ C#/.NET の一回実行バッチで、固定利付債の最終利回り（YTM）
 - PostgreSQL の pending request を一度だけ処理し、成功結果または失敗状態を記録する one-shot batch。
 - Local PostgreSQL は AWS Aurora PostgreSQL の完全な代替ではありません。エンジン差、拡張、パラメータ、可用性、権限・セキュリティ、運用は別途確認が必要です。
 
+## アーキテクチャ
+
+README が GitHub 上で直接表示される Markdown のため、図のソースも同じファイルで管理できる Mermaid を採用しています。
+
+```mermaid
+flowchart LR
+    source["C#アプリのソース<br/>net10.0 · Npgsql 10"] --> dockerfile["Dockerfile<br/>.NET 10 SDK: restore + publish"]
+    dockerfile --> image["バッチ実行イメージ<br/>.NET 10 Runtime<br/>BondYieldBatch.dll"]
+
+    compose["docker-compose.yml<br/>サービス · 環境変数 · healthcheck · volume"]
+    overlay["docker-compose.toxiproxy.yml<br/>遅延試験用オプション"]
+    host["開発ホスト<br/>curl → 127.0.0.1:8474"]
+
+    subgraph batch["バッチコンテナ · one-shot"]
+        direction TB
+        program["Program.cs<br/>接続文字列を読む"]
+        dataSource["NpgsqlDataSource"]
+        runner["BondYieldBatchRunner<br/>pendingを取得 · 順次処理"]
+        repository["PostgresYieldRepository<br/>ADO.NET / SQL"]
+        calculator["BondYieldCalculator<br/>経過利息 · ダーティー価格<br/>二分法でYTM"]
+        output["標準出力/標準エラー・終了コード<br/>0: 成功/対象なし · 1: request失敗<br/>2: 接続文字列なし"]
+
+        program --> dataSource
+        program --> runner
+        dataSource --> repository
+        runner -->|pending取得 · 入力読込 · 結果保存/失敗記録| repository
+        runner -->|計算入力| calculator
+        calculator -->|YTM · 価格 · 残差| runner
+        runner --> output
+    end
+
+    subgraph database["PostgreSQLコンテナ"]
+        direction TB
+        pg[("PostgreSQL 17<br/>bonds · bond_cashflows<br/>yield_requests · yield_results<br/>synthetic_yield_targets (任意)<br/>host port 127.0.0.1:5432")]
+        volume[("名前付きvolume<br/>postgres_data")]
+        pg -->|永続化ファイル| volume
+    end
+
+    seed["初期schema/seed SQL<br/>db/001_schema_and_seed.sql<br/>読み取り専用mount"]
+    synthetic["合成データ生成SQL<br/>db/002_generate_synthetic_data.sql"]
+    cleanup["合成run削除SQL<br/>db/003_cleanup_synthetic_data.sql"]
+    toxiproxy["Toxiproxy 2.12.0<br/>listen :8666 → db:5432"]
+    tests["xUnitテスト<br/>dotnet test"]
+
+    compose -->|--build時にイメージをbuild| dockerfile
+    image --> program
+    compose -->|環境設定を渡してバッチを起動| program
+    compose -->|DBとvolumeを起動| pg
+    overlay -.->|DB接続先を上書き| program
+    seed -->|空volumeの初回のみ| pg
+    synthetic -.->|psqlで合成requestと正解YTMを追加| pg
+    cleanup -.->|psqlで指定runを削除| pg
+    repository -->|通常: Host=db:5432| pg
+    repository -.->|overlay時: Host=toxiproxy:8666| toxiproxy
+    toxiproxy -->|upstream db:5432| pg
+    host -->|制御API| toxiproxy
+    tests -.->|計算器のunit test| calculator
+```
+
+通常はバッチから PostgreSQL へ直接接続します。遅延試験用オーバーレイを加えた場合だけ、バッチの接続先が Toxiproxy に切り替わります。成功時は `yield_results` の UPSERT と request の `completed` 更新を同一トランザクションで保存し、計算に失敗した request は `failed` とエラー内容を記録します。初期 seed SQL は空のDB volumeの初回起動時だけ実行されます。合成データ用SQLとToxiproxyは任意の学習・試験用コンポーネントです。
+
 ## 起動
 
 ```sh
@@ -113,6 +174,61 @@ docker compose exec -T db psql -U bond_app -d bond_yield \
 ```
 
 初回seedの書籍サンプルrequestはこのスクリプトでは更新・削除しません。DB volumeを作り直す操作は不要です。
+
+## ToxiproxyでDB通信に遅延を加える
+
+通常のCompose設定では、バッチはPostgreSQLへ直接接続します。遅延試験では追加の `docker-compose.toxiproxy.yml` を重ね、バッチとDBの間にToxiproxyを挟みます。通常設定は変更されないため、試験後は通常どおり `docker compose run --rm batch` を使えます。
+
+```text
+遅延試験: batch -> toxiproxy:8666 -> db:5432
+制御API:   ホストの 127.0.0.1:8474 -> toxiproxy
+```
+
+まずDBとToxiproxyだけを起動し、制御APIが応答するまで待ちます:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.toxiproxy.yml up -d db toxiproxy
+until curl --fail --silent http://127.0.0.1:8474/version >/dev/null; do sleep 1; done
+```
+
+Toxiproxyが起動するたびに、DB向けプロキシを設定します。`/populate` は既存のプロキシ設定を置き換えるため、このコマンドは繰り返し実行できます。設定はToxiproxyコンテナ内に保持されます:
+
+```bash
+curl --fail --show-error --silent -X POST http://127.0.0.1:8474/populate \
+  -H 'Content-Type: application/json' \
+  -d '[{"name":"postgres","listen":"0.0.0.0:8666","upstream":"db:5432","enabled":true}]'
+```
+
+例として、上り・下りそれぞれに10msの遅延を加えます。これは通信1往復あたり約20msを追加する設定の目安です（TCPの実際の経過時間はパケットの流れなどにも左右されます）:
+
+```bash
+curl --fail --show-error --silent -X POST http://127.0.0.1:8474/proxies/postgres/toxics \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"latency_upstream","type":"latency","stream":"upstream","attributes":{"latency":10,"jitter":0}}'
+curl --fail --show-error --silent -X POST http://127.0.0.1:8474/proxies/postgres/toxics \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"latency_downstream","type":"latency","stream":"downstream","attributes":{"latency":10,"jitter":0}}'
+```
+
+合成データの同じrunをpendingに戻してから、遅延試験用の設定で実行します:
+
+```bash
+time docker compose -f docker-compose.yml -f docker-compose.toxiproxy.yml run --rm batch
+```
+
+遅延を解除するには制御APIのresetを使います。プロキシ自体は残りますが、追加した遅延などのtoxicはすべて解除されます:
+
+```bash
+curl --fail --show-error --silent -X POST http://127.0.0.1:8474/reset
+```
+
+遅延なしの直接接続を比較する場合は、通常の `docker compose run --rm batch` を使い、同じ件数・同じ合成runで比べます。試験用Toxiproxyだけを止める場合は次のとおりです（PostgreSQLとそのデータは止めません）:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.toxiproxy.yml stop toxiproxy
+```
+
+この試験はネットワーク遅延の影響を見るもので、Aurora固有の性能や可用性を再現するものではありません。Toxiproxyの設定はコンテナの再起動・再作成で失われるため、その場合は `/populate` から再設定します。制御APIのホスト公開先は `127.0.0.1` に限定しています。
 
 ## 計算例と制約
 
