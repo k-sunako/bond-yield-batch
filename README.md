@@ -14,64 +14,28 @@ C#/.NET の一回実行バッチで、固定利付債の最終利回り（YTM）
 
 ## アーキテクチャ
 
-README が GitHub 上で直接表示される Markdown のため、図のソースも同じファイルで管理できる Mermaid を採用しています。
+実行時の流れだけに絞った図です。GitHub READMEでそのまま描画できる Mermaid を使っています。
 
 ```mermaid
 flowchart LR
-    source["C#アプリのソース<br/>net10.0 · Npgsql 10"] --> dockerfile["Dockerfile<br/>.NET 10 SDK: restore + publish"]
-    dockerfile --> image["バッチ実行イメージ<br/>.NET 10 Runtime<br/>BondYieldBatch.dll"]
+    compose["docker compose<br/>DB + one-shot batch"]
+    batch["C# batch<br/>pendingを順次処理<br/>入力読込 → YTM計算 → 保存"]
+    db[("PostgreSQL 17<br/>yield_requests: pending → completed / failed<br/>bonds · bond_cashflows · yield_results<br/>postgres_data volume")]
+    overlay["docker-compose.toxiproxy.yml<br/>遅延試験時のみ"]
+    proxy["Toxiproxy<br/>DB :8666<br/>API 127.0.0.1:8474"]
+    logs["ログ・終了コード<br/>0: 成功/対象なし<br/>1: 処理失敗 · 2: 接続設定なし"]
 
-    compose["docker-compose.yml<br/>サービス · 環境変数 · healthcheck · volume"]
-    overlay["docker-compose.toxiproxy.yml<br/>遅延試験用オプション"]
-    host["開発ホスト<br/>curl → 127.0.0.1:8474"]
-
-    subgraph batch["バッチコンテナ · one-shot"]
-        direction TB
-        program["Program.cs<br/>接続文字列を読む"]
-        dataSource["NpgsqlDataSource"]
-        runner["BondYieldBatchRunner<br/>pendingを取得 · 順次処理"]
-        repository["PostgresYieldRepository<br/>ADO.NET / SQL"]
-        calculator["BondYieldCalculator<br/>経過利息 · ダーティー価格<br/>二分法でYTM"]
-        output["標準出力/標準エラー・終了コード<br/>0: 成功/対象なし · 1: request失敗<br/>2: 接続文字列なし"]
-
-        program --> dataSource
-        program --> runner
-        dataSource --> repository
-        runner -->|pending取得 · 入力読込 · 結果保存/失敗記録| repository
-        runner -->|計算入力| calculator
-        calculator -->|YTM · 価格 · 残差| runner
-        runner --> output
-    end
-
-    subgraph database["PostgreSQLコンテナ"]
-        direction TB
-        pg[("PostgreSQL 17<br/>bonds · bond_cashflows<br/>yield_requests · yield_results<br/>synthetic_yield_targets (任意)<br/>host port 127.0.0.1:5432")]
-        volume[("名前付きvolume<br/>postgres_data")]
-        pg -->|永続化ファイル| volume
-    end
-
-    seed["初期schema/seed SQL<br/>db/001_schema_and_seed.sql<br/>読み取り専用mount"]
-    synthetic["合成データ生成SQL<br/>db/002_generate_synthetic_data.sql"]
-    cleanup["合成run削除SQL<br/>db/003_cleanup_synthetic_data.sql"]
-    toxiproxy["Toxiproxy 2.12.0<br/>listen :8666 → db:5432"]
-    tests["xUnitテスト<br/>dotnet test"]
-
-    compose -->|--build時にイメージをbuild| dockerfile
-    image --> program
-    compose -->|環境設定を渡してバッチを起動| program
-    compose -->|DBとvolumeを起動| pg
-    overlay -.->|DB接続先を上書き| program
-    seed -->|空volumeの初回のみ| pg
-    synthetic -.->|psqlで合成requestと正解YTMを追加| pg
-    cleanup -.->|psqlで指定runを削除| pg
-    repository -->|通常: Host=db:5432| pg
-    repository -.->|overlay時: Host=toxiproxy:8666| toxiproxy
-    toxiproxy -->|upstream db:5432| pg
-    host -->|制御API| toxiproxy
-    tests -.->|計算器のunit test| calculator
+    compose -->|DB healthy後にbatchを起動| batch
+    compose -->|DBを起動| db
+    db -->|pending request + 債券条件/CF| batch
+    batch -->|通常: DB読込・結果/status更新| db
+    overlay -.->|DB接続先をproxyに変更| batch
+    batch -.->|遅延試験時の経路| proxy
+    proxy -->|転送| db
+    batch --> logs
 ```
 
-通常はバッチから PostgreSQL へ直接接続します。遅延試験用オーバーレイを加えた場合だけ、バッチの接続先が Toxiproxy に切り替わります。成功時は `yield_results` の UPSERT と request の `completed` 更新を同一トランザクションで保存し、計算に失敗した request は `failed` とエラー内容を記録します。初期 seed SQL は空のDB volumeの初回起動時だけ実行されます。合成データ用SQLとToxiproxyは任意の学習・試験用コンポーネントです。
+通常はバッチからDBへ直接接続します。遅延試験時だけ、オーバーレイでToxiproxy経由に切り替えます。成功時は結果を保存して `completed`、失敗時はエラーを記録して `failed` にします。
 
 ## 起動
 
